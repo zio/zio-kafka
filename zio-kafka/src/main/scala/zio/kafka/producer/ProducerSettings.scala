@@ -179,6 +179,10 @@ final case class ProducerSettings(
   def withMetricsObserver(observer: ProducerMetricsObserver): ProducerSettings =
     copy(metricsObserver = Some(observer))
 
+  /** When p evaluates to true, apply f on the settings. */
+  def when(p: => Boolean)(f: ProducerSettings => ProducerSettings): ProducerSettings =
+    if (p) f(this) else this
+
 }
 
 /**

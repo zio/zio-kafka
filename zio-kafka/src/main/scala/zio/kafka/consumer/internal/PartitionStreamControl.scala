@@ -42,11 +42,6 @@ final class PartitionStreamControl private (
 ) extends PartitionStream {
   private val maxStreamPullIntervalNanos = maxStreamPullInterval.toNanos
 
-  private val logAnnotate = ZIO.logAnnotate(
-    LogAnnotation("topic", tp.topic()),
-    LogAnnotation("partition", tp.partition().toString)
-  )
-
   /** Offer new data for the stream to process. Should be called on every poll, also when `data.isEmpty` */
   private[internal] def offerRecords(data: Chunk[ByteArrayCommittableRecord]): UIO[Unit] =
     ZIO.ifZIO(hasEnded)(
@@ -88,15 +83,15 @@ final class PartitionStreamControl private (
    * To be invoked when the stream is no longer processing. It fails the stream with the given cause.
    */
   private[internal] def halt(cause: Cause[Throwable]): UIO[Unit] =
-    interruptionPromise.failCause(cause).unit
+    interruptionPromise.failCause(cause) *>
+      dataQueue.offer(Exit.failCause(cause.map(Option.apply))).unit *>
+      hasEndedRef.set(true)
 
   /** To be invoked when the partition was revoked, lost or otherwise needs to be ended. */
   private[internal] def end: ZIO[Any, Nothing, Unit] =
-    logAnnotate {
-      ZIO.logDebug(s"Partition ${tp.toString} ending") *>
-        hasEndedRef.set(true) *>
-        dataQueue.offer(EndOfStream).unit
-    }
+    ZIO.logDebug(s"Partition ${tp.toString} ending") *>
+      hasEndedRef.set(true) *>
+      dataQueue.offer(EndOfStream).unit
 
   /** Returns true when the stream is done. */
   private[internal] def isCompleted: ZIO[Any, Nothing, Boolean] =
@@ -150,7 +145,7 @@ object PartitionStreamControl {
         for {
           _     <- requestData
           _     <- diagnostics.emit(DiagnosticEvent.Request(tp))
-          taken <- dataQueue.take.raceFirst(interruptionPromise.await.mapError(Option.apply)).unexit
+          taken <- interruptionPromise.await.mapError(Option.apply).raceFirst(dataQueue.take).unexit
         } yield taken
       notEnded = hasEndedRef.get.negate
 
@@ -174,11 +169,12 @@ object PartitionStreamControl {
                      case Some(exit) => exit
                    }
                  }
-                   // Due to https://github.com/zio/zio/issues/8515 we cannot use Zstream.interruptWhen.
-                   .tap(_ => interruptionPromise.await.whenZIO(interruptionPromise.isDone))
                    // When stream.end was invoked, some chunks of records may be in transit, filter those out.
                    .filterZIO(_ => notEnded)
                    .tap(registerPull(queueInfo, _))
+                   // Check interruption again as close as possible to the stream consumer, but not after
+                   // `flattenChunks` as that would destroy the chunking structure of the stream:
+                   .tap(_ => interruptionPromise.await.whenZIO(interruptionPromise.isDone))
                    .flattenChunks
     } yield new PartitionStreamControl(
       tp,

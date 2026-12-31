@@ -34,7 +34,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
   override def spec: Spec[TestEnvironment with Scope, Any] =
     suite("RunloopSpec")(
       test("runloop creates a new partition stream and polls for new records") {
-        withRunloop() { (mockConsumer, partitionsHub, runloop) =>
+        withRunloop() { (mockConsumer, partitionsHub, subscriptionEnded, runloop) =>
           mockConsumer.schedulePollTask { () =>
             mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L)).asJava)
             mockConsumer.rebalance(Seq(tp10).asJava)
@@ -44,7 +44,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
           }
           for {
             streamStream <- ZStream.fromHubScoped(partitionsHub)
-            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())))
+            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())), subscriptionEnded)
             records <- streamStream
                          .map(_.exit)
                          .flattenExitOption
@@ -74,7 +74,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         "runloop does not start a new stream for a partition that was revoked right after assignment within the same RebalanceEvent"
       ) {
         SlidingDiagnostics.make[DiagnosticEvent](100).flatMap { diagnostics =>
-          withRunloop(diagnostics) { (mockConsumer, partitionsHub, runloop) =>
+          withRunloop(diagnostics) { (mockConsumer, partitionsHub, subscriptionEnded, runloop) =>
             mockConsumer.schedulePollTask { () =>
               mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L), tp11 -> Long.box(0L)).asJava)
               mockConsumer.rebalance(Seq(tp10, tp11).asJava)
@@ -83,7 +83,8 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
             }
             for {
               streamStream <- ZStream.fromHubScoped(partitionsHub)
-              _            <- runloop.addSubscription(Subscription.Topics(Set(tp10, tp11).map(_.topic())))
+              subscription = Subscription.Topics(Set(tp10, tp11).map(_.topic()))
+              _ <- runloop.addSubscription(subscription, subscriptionEnded)
               _ <- streamStream
                      .map(_.exit)
                      .flattenExitOption
@@ -110,9 +111,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
           }
         }
       } @@ flaky(3),
-      test(
-        "runloop continues polling after a lost partition"
-      ) {
+      test("runloop continues polling after a lost partition") {
         SlidingDiagnostics.make[DiagnosticEvent](100).flatMap { diagnostics =>
           var rebalanceListener: ConsumerRebalanceListener = null
 
@@ -127,7 +126,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
             }
           }
 
-          withRunloop(diagnostics, mockConsumer) { (mockConsumer, partitionsHub, runloop) =>
+          withRunloop(diagnostics, mockConsumer) { (mockConsumer, partitionsHub, subscriptionEnded, runloop) =>
             mockConsumer.schedulePollTask { () =>
               mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L), tp11 -> Long.box(0L)).asJava)
               mockConsumer.rebalance(Seq(tp10, tp11).asJava)
@@ -138,11 +137,14 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
             mockConsumer.schedulePollTask { () =>
               mockConsumer.rebalance(Seq.empty.asJava)
               mockConsumer.rebalance(Seq(tp10, tp11).asJava)
+              mockConsumer.addRecord(makeConsumerRecord(tp10, key123))
+              mockConsumer.addRecord(makeConsumerRecord(tp11, key124))
             }
 
             for {
               streamStream <- ZStream.fromHubScoped(partitionsHub)
-              _            <- runloop.addSubscription(Subscription.Topics(Set(tp10, tp11).map(_.topic())))
+              subscription = Subscription.Topics(Set(tp10, tp11).map(_.topic()))
+              _ <- runloop.addSubscription(subscription, subscriptionEnded)
               result <- streamStream
                           .map(_.exit)
                           .flattenExitOption
@@ -160,7 +162,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         }
       },
       test("runloop retries poll upon AuthorizationException and AuthenticationException") {
-        withRunloop() { (mockConsumer, partitionsHub, runloop) =>
+        withRunloop() { (mockConsumer, partitionsHub, subscriptionEnded, runloop) =>
           mockConsumer.schedulePollTask { () =>
             mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L)).asJava)
             mockConsumer.rebalance(Seq(tp10).asJava)
@@ -176,7 +178,8 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
           }
           for {
             streamStream <- ZStream.fromHubScoped(partitionsHub)
-            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())))
+            subscription = Subscription.Topics(Set(tp10.topic()))
+            _ <- runloop.addSubscription(subscription, subscriptionEnded)
             record <- streamStream
                         .map(_.exit)
                         .flattenExitOption
@@ -203,7 +206,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         val settings = consumerSettings
           .withAuthErrorRetrySchedule(Schedule.recurs(0))
           .withMetricsObserver(ConsumerMetricsObserver.NoOp)
-        withRunloop(settings = settings) { (mockConsumer, partitionsHub, runloop) =>
+        withRunloop(settings = settings) { (mockConsumer, partitionsHub, subscriptionEnded, runloop) =>
           // 1st poll: assign the partition with no records, so the per-partition stream parks on dataQueue.take.
           mockConsumer.schedulePollTask { () =>
             mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L)).asJava)
@@ -215,7 +218,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
           }
           for {
             streamStream <- ZStream.fromHubScoped(partitionsHub)
-            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())))
+            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())), subscriptionEnded)
             exit <- streamStream
                       .map(_.exit)
                       .flattenExitOption
@@ -236,13 +239,13 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         val settings = consumerSettings
           .withAuthErrorRetrySchedule(Schedule.recurs(0))
           .withMetricsObserver(ConsumerMetricsObserver.NoOp)
-        withRunloop(settings = settings) { (mockConsumer, _, runloop) =>
+        withRunloop(settings = settings) { (mockConsumer, _, subscriptionEnded, runloop) =>
           val subscription = Subscription.Topics(Set(tp10.topic()))
           mockConsumer.schedulePollTask { () =>
             mockConsumer.setPollException(authException)
           }
           for {
-            _ <- runloop.addSubscription(subscription)
+            _ <- runloop.addSubscription(subscription, subscriptionEnded)
             // Wait for the runloop to crash
             _ <- ZIO.sleep(2.seconds)
             // removeSubscription calls offerAndAwaitCommand; without runloopDone it would hang forever
@@ -266,13 +269,13 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         val settings = consumerSettings
           .withAuthErrorRetrySchedule(Schedule.recurs(0))
           .withMetricsObserver(ConsumerMetricsObserver.NoOp)
-        withRunloop(settings = settings) { (mockConsumer, _, runloop) =>
+        withRunloop(settings = settings) { (mockConsumer, _, subscriptionEnded, runloop) =>
           val subscription = Subscription.Topics(Set(tp10.topic()))
           mockConsumer.schedulePollTask { () =>
             mockConsumer.setPollException(authException)
           }
           for {
-            _ <- runloop.addSubscription(subscription)
+            _ <- runloop.addSubscription(subscription, subscriptionEnded)
             _ <- ZIO.sleep(2.seconds)
             exit <- ZIO.uninterruptible {
                       runloop.removeSubscription(subscription)
@@ -291,13 +294,13 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
         val settings = consumerSettings
           .withAuthErrorRetrySchedule(Schedule.recurs(0))
           .withMetricsObserver(ConsumerMetricsObserver.NoOp)
-        withRunloop(settings = settings) { (mockConsumer, _, runloop) =>
+        withRunloop(settings = settings) { (mockConsumer, _, subscriptionEnded, runloop) =>
           val subscription = Subscription.Topics(Set(tp10.topic()))
           mockConsumer.schedulePollTask { () =>
             mockConsumer.setPollException(authException)
           }
           for {
-            _ <- runloop.addSubscription(subscription)
+            _ <- runloop.addSubscription(subscription, subscriptionEnded)
             _ <- ZIO.sleep(2.seconds)
             exit <- ZIO.uninterruptible {
                       runloop.endStreamsBySubscription(subscription)
@@ -327,34 +330,35 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
           .withAuthErrorRetrySchedule(Schedule.recurs(0))
           .withMetricsObserver(ConsumerMetricsObserver.NoOp)
           .withEmptyPollCountToMetaRefresh(3) // probe committed() after 3 consecutive empty polls
-        withRunloop(mockConsumer = mockConsumer, settings = settings) { (_, partitionsHub, runloop) =>
-          // Poll 1: assign tp10 with no records — empty-poll counter reaches 1.
-          mockConsumer.schedulePollTask { () =>
-            mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L)).asJava)
-            mockConsumer.rebalance(Seq(tp10).asJava)
-          }
-          // Poll 2: empty — counter reaches 2.
-          mockConsumer.schedulePollTask(() => ())
-          // Poll 3: arm the committed() exception — counter reaches 3 (= threshold),
-          // committed() is called and throws TopicAuthorizationException, crashing the runloop.
-          mockConsumer.schedulePollTask { () =>
-            throwOnCommitted = true
-          }
-          for {
-            streamStream <- ZStream.fromHubScoped(partitionsHub)
-            _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())))
-            exit <- streamStream
-                      .map(_.exit)
-                      .flattenExitOption
-                      .flattenChunks
-                      .flatMapPar(Int.MaxValue) { case (_, stream) => stream }
-                      .runDrain
-                      .timeout(10.seconds)
-                      .exit
-          } yield assertTrue(
-            // The stream should fail with the auth exception surfaced by committed(), not time out.
-            exit.causeOption.exists(_.squash == authException)
-          )
+        withRunloop(mockConsumer = mockConsumer, settings = settings) {
+          (_, partitionsHub, subscriptionEnded, runloop) =>
+            // Poll 1: assign tp10 with no records — empty-poll counter reaches 1.
+            mockConsumer.schedulePollTask { () =>
+              mockConsumer.updateEndOffsets(Map(tp10 -> Long.box(0L)).asJava)
+              mockConsumer.rebalance(Seq(tp10).asJava)
+            }
+            // Poll 2: empty — counter reaches 2.
+            mockConsumer.schedulePollTask(() => ())
+            // Poll 3: arm the committed() exception — counter reaches 3 (= threshold),
+            // committed() is called and throws TopicAuthorizationException, crashing the runloop.
+            mockConsumer.schedulePollTask { () =>
+              throwOnCommitted = true
+            }
+            for {
+              streamStream <- ZStream.fromHubScoped(partitionsHub)
+              _            <- runloop.addSubscription(Subscription.Topics(Set(tp10.topic())), subscriptionEnded)
+              exit <- streamStream
+                        .map(_.exit)
+                        .flattenExitOption
+                        .flattenChunks
+                        .flatMapPar(Int.MaxValue) { case (_, stream) => stream }
+                        .runDrain
+                        .timeout(10.seconds)
+                        .exit
+            } yield assertTrue(
+              // The stream should fail with the auth exception surfaced by committed(), not time out.
+              exit.causeOption.exists(_.squash == authException)
+            )
         }
       }
     ) @@ withLiveClock
@@ -364,7 +368,7 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
     mockConsumer: BinaryMockConsumer = new BinaryMockConsumer("latest"),
     settings: ConsumerSettings = consumerSettings
   )(
-    f: (BinaryMockConsumer, PartitionsHub, Runloop) => ZIO[Scope, Throwable, TestResult]
+    f: (BinaryMockConsumer, PartitionsHub, Promise[Throwable, Unit], Runloop) => ZIO[Scope, Throwable, TestResult]
   ): ZIO[Scope, Throwable, TestResult] =
     ZIO.scoped {
       for {
@@ -382,7 +386,8 @@ object RunloopSpec extends ZIOSpecDefaultSlf4j {
                      consumerAccess,
                      partitionsHub
                    )
-        result <- f(mockConsumer, partitionsHub, runloop)
+        subscriptionEnded <- Promise.make[Throwable, Unit]
+        result            <- f(mockConsumer, partitionsHub, subscriptionEnded, runloop)
       } yield result
     }
 

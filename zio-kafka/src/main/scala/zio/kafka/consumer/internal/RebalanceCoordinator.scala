@@ -172,8 +172,8 @@ private[internal] class RebalanceCoordinator(
     } yield ()
   }
 
-  // During a poll, the java kafka client might call each method of the rebalance listener 0 or 1 times.
-  // We do not know the order in which the call-back methods are invoked.
+  // During a poll, the java kafka client can invoke the rebalance listener multiple times.
+  // The callbacks are recorded in invocation order and reconciled after the poll.
   //
   // Ref `lastRebalanceEvent` is used to track what happens during the poll. Just before the poll the
   // `RebalanceEvent.None` is stored. Then during the poll, inside each method of the rebalance listener,
@@ -181,8 +181,7 @@ private[internal] class RebalanceCoordinator(
   //
   // Each method:
   // - emits a diagnostic event
-  // - determines if this is the first method invoked during this poll (`rebalanceEvent.wasInvoked`) to
-  //   make sure that the `restartStreamsOnRebalancing` feature is applied only once per poll
+  // - records the callback
   // - ends streams that need to be ended
   // - updates `lastRebalanceEvent`
   //
@@ -191,9 +190,9 @@ private[internal] class RebalanceCoordinator(
       lastRebalanceEvent.updateZIO { rebalanceEvent =>
         ZIO.logDebug {
           val sameRebalance = if (rebalanceEvent.wasInvoked) " in same rebalance" else ""
-          s"${assignedTps.size} partitions are assigned$sameRebalance"
+          s"${assignedTps.size} partitions are assigned$sameRebalance: ${assignedTps.mkString(", ")}"
         }.as {
-          rebalanceEvent.addCallback(RebalanceCallback(assignedTps, Set.empty, Set.empty, Chunk.empty))
+          rebalanceEvent.addCallback(AssignedCallback(assignedTps))
         }
       },
     onRevoked = revokedTps =>
@@ -201,23 +200,23 @@ private[internal] class RebalanceCoordinator(
         for {
           _ <- ZIO.logDebug {
                  val sameRebalance = if (rebalanceEvent.wasInvoked) " in same rebalance" else ""
-                 s"${revokedTps.size} partitions are revoked$sameRebalance"
+                 s"${revokedTps.size} partitions are revoked$sameRebalance: ${revokedTps.mkString(", ")}"
                }
           assignedStreams <- getCurrentAssignedStreams
           streamsToEnd = assignedStreams.filter(control => revokedTps.contains(control.tp))
           _ <- endStreams(streamsToEnd)
           _ <- ZIO.logTrace("onRevoked done")
-        } yield rebalanceEvent.addCallback(RebalanceCallback(Set.empty, revokedTps, Set.empty, streamsToEnd))
+        } yield rebalanceEvent.addCallback(RevokedCallback(revokedTps, streamsToEnd))
       },
     onLost = lostTps =>
       lastRebalanceEvent.updateZIO { rebalanceEvent =>
         for {
-          _               <- ZIO.logDebug(s"${lostTps.size} partitions are lost")
+          _               <- ZIO.logDebug(s"${lostTps.size} partitions are lost: ${lostTps.mkString(", ")}")
           assignedStreams <- getCurrentAssignedStreams
           lostStreams = assignedStreams.filter(control => lostTps.contains(control.tp))
           _ <- ZIO.foreachDiscard(lostStreams)(_.end)
           _ <- ZIO.logTrace(s"onLost done")
-        } yield rebalanceEvent.addCallback(RebalanceCallback(Set.empty, Set.empty, lostTps, lostStreams))
+        } yield rebalanceEvent.addCallback(LostCallback(lostTps, lostStreams))
       }
   )
 }
@@ -246,30 +245,67 @@ private[internal] object RebalanceCoordinator {
         endOffsetCommitStatus
   }
 
-  final case class RebalanceCallback(
-    assignedTps: Set[TopicPartition],
-    revokedTps: Set[TopicPartition],
-    lostTps: Set[TopicPartition],
-    endedStreams: Chunk[PartitionStreamControl]
-  ) {
-    def append(other: RebalanceCallback): RebalanceCallback =
-      RebalanceCallback(
-        assignedTps ++ other.assignedTps -- other.revokedTps -- other.lostTps,
-        revokedTps ++ other.revokedTps,
-        lostTps ++ other.lostTps,
-        endedStreams ++ other.endedStreams
-      )
-  }
+  abstract sealed class RebalanceCallback
+  final case class AssignedCallback(assignedTps: Set[TopicPartition]) extends RebalanceCallback
+  final case class RevokedCallback(revokedTps: Set[TopicPartition], endedStreams: Chunk[PartitionStreamControl])
+      extends RebalanceCallback
+  final case class LostCallback(lostTps: Set[TopicPartition], endedStreams: Chunk[PartitionStreamControl])
+      extends RebalanceCallback
 
   final case class RebalanceEvent(rebalanceCallbacks: Chunk[RebalanceCallback]) {
-    def wasInvoked: Boolean = rebalanceCallbacks.nonEmpty
+    def isEmpty: Boolean    = rebalanceCallbacks.isEmpty
+    def wasInvoked: Boolean = !isEmpty
 
     def addCallback(callback: RebalanceCallback): RebalanceEvent =
       copy(rebalanceCallbacks :+ callback)
+
+    /**
+     * Reconciles the callbacks in invocation order. A partition assigned by an earlier callback is removed if a later
+     * callback revokes or loses it; a later assignment adds it again.
+     */
+    def reconcile: RebalanceReconciliation =
+      rebalanceCallbacks.foldLeft(RebalanceReconciliation.Empty) {
+        case (state, AssignedCallback(assigned)) =>
+          state.copy(
+            assignedTps = state.assignedTps ++ assigned,
+            startingTps = state.startingTps ++ assigned
+          )
+        case (state, RevokedCallback(revoked, ended)) =>
+          state.copy(
+            assignedTps = state.assignedTps -- revoked,
+            revokedTps = state.revokedTps ++ revoked,
+            endedStreams = state.endedStreams ++ ended,
+            startingTps = state.startingTps -- revoked
+          )
+        case (state, LostCallback(lost, ended)) =>
+          state.copy(
+            assignedTps = state.assignedTps -- lost,
+            lostTps = state.lostTps ++ lost,
+            endedStreams = state.endedStreams ++ ended,
+            startingTps = state.startingTps -- lost
+          )
+      }
   }
 
   object RebalanceEvent {
     val None: RebalanceEvent =
       RebalanceEvent(Chunk.empty)
+  }
+
+  /**
+   * The partitions assigned, revoked, or lost, the streams ended during the rebalance, and the partitions for which new
+   * streams must be created.
+   */
+  final case class RebalanceReconciliation(
+    assignedTps: Set[TopicPartition],
+    revokedTps: Set[TopicPartition],
+    lostTps: Set[TopicPartition],
+    endedStreams: Chunk[PartitionStreamControl],
+    startingTps: Set[TopicPartition]
+  )
+
+  object RebalanceReconciliation {
+    val Empty: RebalanceReconciliation =
+      RebalanceReconciliation(Set.empty, Set.empty, Set.empty, Chunk.empty, Set.empty)
   }
 }

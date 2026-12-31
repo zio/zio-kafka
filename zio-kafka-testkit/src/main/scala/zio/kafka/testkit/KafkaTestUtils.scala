@@ -152,7 +152,7 @@ object KafkaTestUtils {
       new ProducerRecord(topic, key, message),
       Serde.string,
       Serde.string
-    ) <* kafka19811Workaround
+    )
 
   /**
    * Produce a single message to the given partition of a topic.
@@ -168,7 +168,7 @@ object KafkaTestUtils {
       new ProducerRecord(topic, partition, key, message),
       Serde.string,
       Serde.string
-    ) <* kafka19811Workaround
+    )
 
   /**
    * Produce many messages to the given partition of a topic.
@@ -185,7 +185,7 @@ object KafkaTestUtils {
       }),
       Serde.string,
       Serde.string
-    ) <* kafka19811Workaround
+    )
 
   /**
    * Produce many messages to a topic.
@@ -201,7 +201,7 @@ object KafkaTestUtils {
       }),
       Serde.string,
       Serde.string
-    ) <* kafka19811Workaround
+    )
 
   /**
    * A stream that produces messages to a topic on a schedule for as long as it is running.
@@ -237,6 +237,7 @@ object KafkaTestUtils {
     maxPollInterval: Duration = 5.minutes,
     `max.poll.records`: Int = 100, // settings this higher can cause concurrency bugs to go unnoticed
     commitTimeout: Duration = ConsumerSettings.defaultCommitTimeout,
+    groupProtocol: GroupProtocol = ClassicGroupProtocol,
     diagnostics: Consumer.ConsumerDiagnostics = Diagnostics.NoOp,
     properties: Map[String, String] = Map.empty
   ): URIO[Kafka, ConsumerSettings] =
@@ -250,10 +251,15 @@ object KafkaTestUtils {
         .withCommitTimeout(commitTimeout)
         .withProperties(
           ConsumerConfig.METADATA_MAX_AGE_CONFIG         -> "100",
-          ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG       -> "3000",
-          ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG    -> "1000",
           ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG -> allowAutoCreateTopics.toString
         )
+        .withGroupProtocol(groupProtocol)
+        .when(groupProtocol == ClassicGroupProtocol) {
+          _.withProperties(
+            ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG    -> "3000",
+            ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG -> "1000"
+          )
+        }
         .withOffsetRetrieval(offsetRetrieval)
         .withRebalanceSafeCommits(rebalanceSafeCommits)
         .withMaxRebalanceDuration(maxRebalanceDuration)
@@ -277,6 +283,7 @@ object KafkaTestUtils {
     rebalanceSafeCommits: Boolean = false,
     maxRebalanceDuration: Duration = 3.minutes,
     commitTimeout: Duration = ConsumerSettings.defaultCommitTimeout,
+    groupProtocol: GroupProtocol = ClassicGroupProtocol,
     properties: Map[String, String] = Map.empty
   ): ZIO[Scope & Kafka, Throwable, Consumer] =
     for {
@@ -290,6 +297,7 @@ object KafkaTestUtils {
                     maxRebalanceDuration = maxRebalanceDuration,
                     properties = properties,
                     commitTimeout = commitTimeout,
+                    groupProtocol = groupProtocol,
                     diagnostics = diagnostics
                   )
       c <- Consumer.make(settings)
@@ -321,6 +329,7 @@ object KafkaTestUtils {
     rebalanceSafeCommits: Boolean = false,
     maxRebalanceDuration: Duration = 3.minutes,
     commitTimeout: Duration = ConsumerSettings.defaultCommitTimeout,
+    groupProtocol: GroupProtocol = ClassicGroupProtocol,
     properties: Map[String, String] = Map.empty
   ): ZLayer[Kafka, Throwable, Consumer] =
     ZLayer.scoped {
@@ -334,6 +343,7 @@ object KafkaTestUtils {
         rebalanceSafeCommits,
         maxRebalanceDuration,
         commitTimeout,
+        groupProtocol,
         properties
       )
     }
@@ -355,6 +365,7 @@ object KafkaTestUtils {
     offsetRetrieval: OffsetRetrieval = OffsetRetrieval.Auto(AutoOffsetStrategy.Earliest),
     rebalanceSafeCommits: Boolean = false,
     diagnostics: ConsumerDiagnostics = Diagnostics.NoOp,
+    groupProtocol: GroupProtocol = ClassicGroupProtocol,
     properties: Map[String, String] = Map.empty
   ): URIO[Kafka, ConsumerSettings] =
     consumerSettings(
@@ -365,6 +376,7 @@ object KafkaTestUtils {
       offsetRetrieval = offsetRetrieval,
       rebalanceSafeCommits = rebalanceSafeCommits,
       diagnostics = diagnostics,
+      groupProtocol = groupProtocol,
       properties = properties
     )
       .map(_.withReadCommitted())

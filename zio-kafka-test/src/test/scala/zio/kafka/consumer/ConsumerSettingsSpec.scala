@@ -38,6 +38,13 @@ object ConsumerSettingsSpec extends ZIOSpecDefaultSlf4j {
           val driverSettings = ConsumerSettings(List("host")).withRebalanceSafeCommits(false).driverSettings
           assertTrue(!driverSettings.contains(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG))
         },
+        test("does not set partition assigner when consumer group protocol is enabled") {
+          val driverSettings = ConsumerSettings(List("host"))
+            .withRebalanceSafeCommits(true)
+            .withConsumerGroupProtocol()
+            .driverSettings
+          assertTrue(!driverSettings.contains(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG))
+        },
         test("adds other properties") {
           val driverSettings = ConsumerSettings(List("host"))
             .withProperty("p1", "v1")
@@ -102,6 +109,23 @@ object ConsumerSettingsSpec extends ZIOSpecDefaultSlf4j {
               "implementation, or use ConsumerSettings.withOffsetRetrieval which converts it automatically."
           )
         },
+        Map(
+          "session.timeout.ms"            -> "1000",
+          "heartbeat.interval.ms"         -> "1000",
+          "partition.assignment.strategy" -> classOf[RangeAssignor].getName
+        ).map { case (property, value) =>
+          test(s"rejects property $property when consumer group protocol is enabled") {
+            assertFailsWithIllegalArgumentException(
+              ConsumerSettings(List("host"))
+                .withConsumerGroupProtocol()
+                .withProperty(property, value)
+                .validate,
+              "Invalid consumer settings: When the consumer group protocol is enabled, " +
+                "properties `partition.assignment.strategy`, `session.timeout.ms` and `heartbeat.interval.ms` " +
+                "must not be set."
+            )
+          }
+        }.reduce(_ + _),
         test("rejects with multiple problems") {
           assertFailsWithIllegalArgumentException(
             ConsumerSettings(List("host"))
