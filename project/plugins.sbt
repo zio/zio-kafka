@@ -1,4 +1,4 @@
-val zioSbtVersion = "0.8.16"
+val zioSbtVersion = "0.8.18"
 
 addSbtPlugin("dev.zio" % "zio-sbt-ecosystem" % zioSbtVersion)
 addSbtPlugin("dev.zio" % "zio-sbt-website"   % zioSbtVersion)
