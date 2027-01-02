@@ -37,7 +37,7 @@ object Subscription {
   final case class Manual(topicPartitions: Set[TopicPartition]) extends Subscription
 
   /**
-   * Create a subscription for one or more topics
+   * Create a subscription for one or more topics.
    *
    * @param name
    *   Topic to subscribe to
@@ -48,7 +48,7 @@ object Subscription {
     Topics(Set(name) ++ names.toSet)
 
   /**
-   * Create a subscription for all topics matching the given pattern
+   * Create a subscription for all topics matching the given pattern.
    *
    * @param pattern
    *   Pattern
@@ -57,7 +57,7 @@ object Subscription {
     Pattern(pattern)
 
   /**
-   * Create a subscription for all topics matching the given pattern
+   * Create a subscription for all topics matching the given pattern.
    *
    * @param pattern
    *   Pattern to be converted to a Regex
@@ -68,7 +68,7 @@ object Subscription {
     ZIO.attempt(new Regex(pattern)).map(Pattern.apply)
 
   /**
-   * Create a subscription for all topics matching the given pattern
+   * Create a subscription for all topics matching the given pattern.
    *
    * @param pattern
    *   Pattern
@@ -77,9 +77,9 @@ object Subscription {
     Pattern(new Regex(pattern.pattern()))
 
   /**
-   * Create a manual subscription to a fixed set of topic-partitions
+   * Create a manual subscription to a fixed set of topic-partitions.
    *
-   * A consumer with this type of subscription does not perform consumer rebalancing
+   * A consumer with this type of subscription does not perform consumer rebalancing.
    *
    * @param topicPartitions
    *   Tuples of topic and partition
@@ -88,13 +88,9 @@ object Subscription {
     Manual(topicPartitions.map { case (topic, partition) => new TopicPartition(topic, partition) }.toSet)
 
   /**
-   * Create a subscription to a single topic-partition
+   * Create a subscription to a single topic-partition.
    *
-   * A consumer with this type of subscription does not perform consumer rebalancing
-   *
-   * @param topic
-   * @param partition
-   * @return
+   * A consumer with this type of subscription does not perform consumer rebalancing.
    */
   def manual(topic: String, partition: Int): Manual =
     manual((topic, partition))
@@ -103,8 +99,10 @@ object Subscription {
     case (Pattern(p1), Pattern(p2)) => Some(Pattern(s"$p1|$p2".r))
     case (Topics(t1), Topics(t2))   => Some(Topics(t1 ++ t2))
     case (Manual(tp1), Manual(tp2)) => Some(Manual(tp1 ++ tp2))
-    case _ =>
-      None // Although we could combine Pattern and Topics, the Kafka consumer will throw exceptions when changing the subscription type
+    case _                          =>
+      // Although we could combine Pattern and Topics, the Kafka consumer will throw exceptions when changing the
+      // subscription type.
+      None
   }
 
   private[consumer] def unionAll(subscriptions: NonEmptyChunk[Subscription]): Option[Subscription] =

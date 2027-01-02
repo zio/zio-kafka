@@ -20,6 +20,11 @@ import scala.jdk.CollectionConverters._
 object RebalanceCoordinatorSpec extends ZIOSpecDefaultSlf4j {
   type BinaryMockConsumer = MockConsumer[Array[Byte], Array[Byte]]
 
+  private val tp0 = new TopicPartition("topic", 0)
+  private val tp1 = new TopicPartition("topic", 1)
+  private val tp2 = new TopicPartition("topic", 2)
+  private val tp3 = new TopicPartition("topic", 3)
+
   private val mockMetrics = new ConsumerMetricsObserver {
     override def observePoll(resumedCount: Int, pausedCount: Int, latency: zio.Duration, pollSize: Int): UIO[Unit] =
       ZIO.unit
@@ -42,54 +47,105 @@ object RebalanceCoordinatorSpec extends ZIOSpecDefaultSlf4j {
         for {
           lastEvent <- Ref.Synchronized.make(RebalanceCoordinator.RebalanceEvent.None)
           consumer = new BinaryMockConsumer("latest") {}
-          tp       = new TopicPartition("topic", 0)
-          tp2      = new TopicPartition("topic", 1)
-          tp3      = new TopicPartition("topic", 2)
-          tp4      = new TopicPartition("topic", 3)
           listener <- makeCoordinator(lastEvent, consumer, rebalanceSafeCommits = false)
-          _        <- listener.toRebalanceListener.onAssigned(Set(tp))
-          _        <- listener.toRebalanceListener.onAssigned(Set(tp4))
-          _        <- listener.toRebalanceListener.onRevoked(Set(tp2))
-          _        <- listener.toRebalanceListener.onLost(Set(tp3))
+          _        <- listener.toRebalanceListener.onAssigned(Set(tp0))
+          _        <- listener.toRebalanceListener.onAssigned(Set(tp3))
+          _        <- listener.toRebalanceListener.onRevoked(Set(tp1))
+          _        <- listener.toRebalanceListener.onLost(Set(tp2))
           event    <- lastEvent.get
-        } yield {
-          def matches(
-            rebalanceCallback: RebalanceCallback,
-            assigned: Set[TopicPartition],
-            revoked: Set[TopicPartition],
-            lost: Set[TopicPartition]
-          ): TestResult =
-            assertTrue(
-              rebalanceCallback.assignedTps == assigned,
-              rebalanceCallback.revokedTps == revoked,
-              rebalanceCallback.lostTps == lost
-            )
-          assertTrue(
-            event.wasInvoked,
-            event.rebalanceCallbacks.size == 4
-          ) &&
-          matches(event.rebalanceCallbacks(0), Set(tp), Set.empty, Set.empty) &&
-          matches(event.rebalanceCallbacks(1), Set(tp4), Set.empty, Set.empty) &&
-          matches(event.rebalanceCallbacks(2), Set.empty, Set(tp2), Set.empty) &&
-          matches(event.rebalanceCallbacks(3), Set.empty, Set.empty, Set(tp3))
-        }
+        } yield assertTrue(
+          event.wasInvoked,
+          event.rebalanceCallbacks.size == 4,
+          event.rebalanceCallbacks(0) == AssignedCallback(Set(tp0)),
+          event.rebalanceCallbacks(1) == AssignedCallback(Set(tp3)),
+          event.rebalanceCallbacks(2).asInstanceOf[RevokedCallback].revokedTps == Set(tp1),
+          event.rebalanceCallbacks(3).asInstanceOf[LostCallback].lostTps == Set(tp2)
+        )
       },
       test("should end streams for revoked and lost partitions") {
         for {
           lastEvent <- Ref.Synchronized.make(RebalanceCoordinator.RebalanceEvent.None)
           consumer = new BinaryMockConsumer("latest") {}
-          tp       = new TopicPartition("topic", 0)
-          tp2      = new TopicPartition("topic", 1)
-          tp3      = new TopicPartition("topic", 2)
-          assignedStreams <- ZIO.foreach(Chunk(tp, tp2, tp3))(makeStreamControl)
+          assignedStreams <- ZIO.foreach(Chunk(tp0, tp1, tp2))(makeStreamControl)
           listener        <- makeCoordinator(lastEvent, consumer, rebalanceSafeCommits = true, assignedStreams)
-          _               <- listener.toRebalanceListener.onAssigned(Set(tp))
-          _               <- listener.toRebalanceListener.onRevoked(Set(tp2))
-          _               <- listener.toRebalanceListener.onLost(Set(tp3))
+          _               <- listener.toRebalanceListener.onAssigned(Set(tp0))
+          _               <- listener.toRebalanceListener.onRevoked(Set(tp1))
+          _               <- listener.toRebalanceListener.onLost(Set(tp2))
           event           <- lastEvent.get
-          endedStreamTps = event.rebalanceCallbacks.flatMap(_.endedStreams).map(_.tp).toSet
-        } yield assertTrue(endedStreamTps == Set(tp2, tp3))
+          endedStreamTps = event.rebalanceCallbacks.flatMap {
+                             case RevokedCallback(_, endedStreams) => endedStreams
+                             case LostCallback(_, endedStreams)    => endedStreams
+                             case _: AssignedCallback              => Chunk.empty
+                           }
+                             .map(_.tp)
+                             .toSet
+        } yield assertTrue(endedStreamTps == Set(tp1, tp2))
       },
+      suite("reconcile callbacks")(
+        test("revoked then assigned") {
+          for {
+            stream0 <- makeStreamControl(tp0)
+            revokedThenAssigned = reconcile(
+                                    RevokedCallback(Set(tp0), Chunk(stream0)),
+                                    AssignedCallback(Set(tp0))
+                                  )
+          } yield assertTrue(
+            // tp0 is assigned, revoked, ended and started
+            revokedThenAssigned == RebalanceReconciliation(Set(tp0), Set(tp0), Set.empty, Chunk(stream0), Set(tp0))
+          )
+        },
+        test("assigned then revoked") {
+          for {
+            stream0 <- makeStreamControl(tp0)
+            assignedThenRevoked = reconcile(
+                                    AssignedCallback(Set(tp0)),
+                                    RevokedCallback(Set(tp0), Chunk(stream0))
+                                  )
+          } yield assertTrue(
+            // tp0 is NOT assigned, revoked, ended and NOT started
+            assignedThenRevoked == RebalanceReconciliation(Set.empty, Set(tp0), Set.empty, Chunk(stream0), Set.empty)
+          )
+        },
+        test("revoked only") {
+          for {
+            stream0 <- makeStreamControl(tp0)
+            revokedOnly = reconcile(RevokedCallback(Set(tp0), Chunk(stream0)))
+          } yield assertTrue(
+            // tp0 is NOT assigned, revoked, ended and NOT started
+            revokedOnly == RebalanceReconciliation(Set.empty, Set(tp0), Set.empty, Chunk(stream0), Set.empty)
+          )
+        },
+        test("revoked then empty assigned") {
+          // Group consumer protocol does empty assigned callbacks to indicate a new epoch starts
+          for {
+            stream0 <- makeStreamControl(tp0)
+            revokedThenEmptyAssigned = reconcile(
+                                         RevokedCallback(Set(tp0), Chunk(stream0)),
+                                         AssignedCallback(Set.empty)
+                                       )
+          } yield assertTrue(
+            // tp0 is NOT assigned, revoked, ended and NOT started
+            revokedThenEmptyAssigned == RebalanceReconciliation(
+              Set.empty,
+              Set(tp0),
+              Set.empty,
+              Chunk(stream0),
+              Set.empty
+            )
+          )
+        },
+        test("revoked then other assigned") {
+          for {
+            stream0 <- makeStreamControl(tp0)
+            revokedThenOtherAssigned = reconcile(
+                                         RevokedCallback(Set(tp0), Chunk(stream0)),
+                                         AssignedCallback(Set(tp1))
+                                       )
+          } yield assertTrue(
+            revokedThenOtherAssigned == RebalanceReconciliation(Set(tp1), Set(tp0), Set.empty, Chunk(stream0), Set(tp1))
+          )
+        }
+      ),
       suite("rebalanceSafeCommits")(
         test("holds up rebalance until the last pulled offset is committed") {
           // Outline of this test:
@@ -292,6 +348,8 @@ object RebalanceCoordinatorSpec extends ZIOSpecDefaultSlf4j {
       s.mapChunksZIO(chunk => f(chunk).as(chunk))
   }
 
+  private def reconcile(callbacks: RebalanceCallback*): RebalanceReconciliation =
+    RebalanceEvent(Chunk.fromIterable(callbacks)).reconcile
 }
 
 abstract private class MockCommitter extends Committer {

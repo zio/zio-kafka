@@ -56,24 +56,30 @@ private[consumer] final class RunloopAccess private (
    */
   def subscribe(
     subscription: Subscription
-  ): ZIO[Scope, Throwable, StreamControl[Any, Nothing, Take[Throwable, PartitionAssignment]]] =
+  ): ZIO[Scope, Throwable, StreamControl[Any, Throwable, Take[Throwable, PartitionAssignment]]] =
     for {
-      ended                     <- Promise.make[Nothing, Unit] // For ending the stream of partition streams
+      ended                     <- Promise.make[Throwable, Unit]
       partitionAssignmentStream <- ZStream.fromHubScoped(partitionHub)
       // starts the Runloop if not already started
-      _ <- withRunloopZIO(requireRunning = true)(_.addSubscription(subscription))
+      _ <- withRunloopZIO(requireRunning = true)(_.addSubscription(subscription, ended))
       _ <- ZIO.addFinalizer {
              withRunloopZIO(requireRunning = false)(_.removeSubscription(subscription).ignore) <*
                diagnostics.emit(DiagnosticEvent.SubscriptionFinalized)
            }
-    } yield new StreamControl[Any, Nothing, Take[Throwable, PartitionAssignment]] {
-      override def stream = partitionAssignmentStream.interruptWhen(
-        ended
-      ) // This also prevents any partitions assigned during a rebalance after initiating the graceful shutdown to be consumed
+    } yield new StreamControl[Any, Throwable, Take[Throwable, PartitionAssignment]] {
+
+      /** The stream of partition assignments (where each assignment is a streams) for this subscription. */
+      override def stream =
+        // Interrupting the 'outer' stream, prevents any newly partition assigned during a rebalance after initiating
+        // (graceful) shutdown to be consumed. `Ended` also communicates 'inner' stream errors (such as pull interval
+        // exceeded) to the 'outer' stream, even when the 'inner' stream is still running.
+        partitionAssignmentStream.interruptWhen(ended)
+
+      /** Gracefully end the stream. */
       override def end =
-        ended.succeed(()).ignore *> withRunloopZIO(requireRunning = false)(
+        ended.succeed(()).ignore *> withRunloopZIO(requireRunning = false) {
           _.endStreamsBySubscription(subscription).ignore
-        )
+        }
 
     }
 

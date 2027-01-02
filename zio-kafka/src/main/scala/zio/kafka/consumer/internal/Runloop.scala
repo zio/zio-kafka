@@ -58,18 +58,18 @@ private[consumer] final class Runloop private (
         )
         .unit
 
-  private[internal] def addSubscription(subscription: Subscription): Task[Unit] =
+  private[internal] def addSubscription(subscription: Subscription, ended: Promise[Throwable, Unit]): Task[Unit] =
     for {
       _ <- ZIO.logDebug(s"Add subscription $subscription")
-      _ <- offerAndAwaitCommand(RunloopCommand.AddSubscription(subscription, _))
+      _ <- offerAndAwaitCommand(cont => RunloopCommand.AddSubscription(subscription, ended, cont))
       _ <- ZIO.logDebug(s"Done for subscription $subscription")
     } yield ()
 
   private[internal] def removeSubscription(subscription: Subscription): Task[Unit] =
-    offerAndAwaitCommand(RunloopCommand.RemoveSubscription(subscription, _))
+    offerAndAwaitCommand(cont => RunloopCommand.RemoveSubscription(subscription, cont))
 
   private[internal] def endStreamsBySubscription(subscription: Subscription): Task[Unit] =
-    offerAndAwaitCommand(RunloopCommand.EndStreamsBySubscription(subscription, _))
+    offerAndAwaitCommand(cont => RunloopCommand.EndStreamsBySubscription(subscription, cont))
 
   private[internal] def offerAndAwaitCommand[A](f: Promise[Throwable, A] => RunloopCommand): Task[A] =
     // Callable from finalizers (uninterruptible) and regular code. The offer must not be interrupted, and
@@ -100,7 +100,8 @@ private[consumer] final class Runloop private (
 
   /**
    * Does all needed to end revoked partitions:
-   *   1. Complete the revoked assigned streams 2. Remove from the list of pending requests
+   *   - Complete the revoked assigned streams
+   *   - Remove from the list of pending requests
    * @return
    *   New pending requests, new active assigned streams
    */
@@ -249,12 +250,11 @@ private[consumer] final class Runloop private (
                s" $pendingCommitCount pending commits," +
                s" resuming ${partitionsToFetch.size} out of ${state.assignedStreams.size} partitions"
            )
-      _ <- currentStateRef.set(state)
+      // Type annotation to keep IntelliJ's scala compiler happy:
+      _ <- currentStateRef.set(state): Task[Unit]
       pollResultAndCounts <-
         consumer.runloopAccess { c =>
           for {
-            assignment <- ZIO.attempt(c.assignment())
-            _          <- verifyAssignedStreamsMatchesAssignment(state.assignedStreams, assignment.asScala.toSet)
             resumeAndPauseCounts <- resumeAndPausePartitions(c, partitionsToFetch)
             (toResumeCount, toPauseCount) = resumeAndPauseCounts
 
@@ -300,8 +300,8 @@ private[consumer] final class Runloop private (
                    )
                  }
 
-            pollresult <- rebalanceCoordinator.getAndResetLastEvent.flatMap {
-                            case RebalanceEvent(rebalanceCallbacks) if rebalanceCallbacks.isEmpty =>
+            pollResult <- rebalanceCoordinator.getAndResetLastEvent.flatMap {
+                            case event: RebalanceEvent if event.isEmpty =>
                               // The fast track, rebalance listener was not invoked:
                               //   no assignment changes, no new commits, only new records.
                               ZIO.succeed(
@@ -313,14 +313,14 @@ private[consumer] final class Runloop private (
                                 )
                               )
 
-                            case RebalanceEvent(rebalanceCallbacks) =>
+                            case event: RebalanceEvent =>
                               // The slow track, the rebalance listener was invoked:
                               //   some partitions were assigned, revoked or lost,
                               //   some streams have ended.
 
                               @SuppressWarnings(Array("scalafix:DisableSyntax.noValPatterns"))
-                              val RebalanceCallback(assignedTps, revokedTps, lostTps, endedStreams) =
-                                rebalanceCallbacks.reduce(_ append _)
+                              val RebalanceReconciliation(assignedTps, revokedTps, lostTps, endedStreams, startingTps) =
+                                event.reconcile
 
                               val currentAssigned = c.assignment().asScala.toSet
                               val endedTps        = endedStreams.map(_.tp).toSet
@@ -335,12 +335,6 @@ private[consumer] final class Runloop private (
 
                                 ignoreRecordsForTps <- doSeekForNewPartitions(c, assignedTps)
 
-                                // The topic partitions that need a new stream are:
-                                //  1. Those that are freshly assigned
-                                //  2. Those that are still assigned but were ended in the rebalance listener because
-                                //     of `restartStreamsOnRebalancing` being true
-                                startingTps = assignedTps ++ (currentAssigned intersect endedTps)
-
                                 startingStreams <-
                                   ZIO.foreach(Chunk.fromIterable(startingTps))(newPartitionStream).tap { newStreams =>
                                     ZIO.logDebug(s"Offering partition assignment $startingTps") *>
@@ -352,10 +346,9 @@ private[consumer] final class Runloop private (
                                 updatedAssignedStreams =
                                   state.assignedStreams.filter(s => !endedTps.contains(s.tp)) ++ startingStreams
 
-                                // Remove pending requests for all streams that ended:
+                                // Remove pending requests for all streams that ended during the rebalance:
                                 //  1. streams that were ended because the partition was lost
                                 //  2. streams that were ended because the partition was revoked
-                                //  3. streams that were ended because of `restartStreamsOnRebalancing` being true
                                 updatedPendingRequests =
                                   state.pendingRequests.filter { pendingRequest =>
                                     val tp = pendingRequest.tp
@@ -382,17 +375,14 @@ private[consumer] final class Runloop private (
                                          ended = endedStreams.map(_.tp).toSet
                                        )
                                      )
-                                // Ensure that all assigned partitions have a stream and no streams are present for unassigned streams
-                                _ <-
-                                  ZIO
-                                    .logWarning(
-                                      s"Not all assigned partitions have a (single) stream or vice versa. Assigned: ${currentAssigned.mkString(",")}, streams: ${updatedAssignedStreams.map(_.tp).mkString(",")}"
-                                    )
-                                    .when(
-                                      currentAssigned != updatedAssignedStreams
-                                        .map(_.tp)
-                                        .toSet || currentAssigned.size != updatedAssignedStreams.size
-                                    )
+
+                                // Check that every assigned topic-partition has exactly 1 stream (and vice versa).
+                                // The consumer group protocol (KIP-848) can deliver revocation and assignment callbacks
+                                // in separate polls. In other words: just revoked/lost partition(s) are still assigned,
+                                // while we should not have a stream for those (unless it was immediately re-assigned).
+                                activePartitions = (currentAssigned -- revokedTps -- lostTps) ++ assignedTps
+                                _ <- verifyAssignedStreamsMatchesAssignment(updatedAssignedStreams, activePartitions)
+
                               } yield Runloop.PollResult(
                                 records = polledRecords,
                                 ignoreRecordsForTps = ignoreRecordsForTps,
@@ -400,7 +390,7 @@ private[consumer] final class Runloop private (
                                 assignedStreams = updatedAssignedStreams
                               )
                           }
-          } yield (pollresult, updatedCounts)
+          } yield (pollResult, updatedCounts)
         }
       (pollResult, updatedCounts) = pollResultAndCounts
       fulfillResult <- offerRecordsToStreams(
@@ -410,7 +400,6 @@ private[consumer] final class Runloop private (
                          pollResult.records
                        )
       _ <- committer.cleanupPendingCommits
-      _ <- checkStreamPullInterval(pollResult.assignedStreams)
     } yield state.copy(
       pendingRequests = fulfillResult.pendingRequests,
       assignedStreams = pollResult.assignedStreams,
@@ -418,46 +407,64 @@ private[consumer] final class Runloop private (
     )
   }
 
+  /**
+   * Verify that:
+   *   - all assigned partitions have a stream AND
+   *   - no streams are present for unassigned streams.
+   *
+   * Log a warning when the verification fails.
+   */
   private def verifyAssignedStreamsMatchesAssignment(
     assignedStreams: Chunk[PartitionStreamControl],
     currentAssigned: Set[TopicPartition]
   ): ZIO[Any, Nothing, Unit] =
-    ZIO
-      .logWarning(
-        s"Not all assigned partitions have a (single) stream or vice versa. Assigned: ${currentAssigned.mkString(",")}, streams: ${assignedStreams.map(_.tp).mkString(",")}"
+    if (currentAssigned.size == assignedStreams.size && currentAssigned == assignedStreams.map(_.tp).toSet) {
+      ZIO.unit
+    } else {
+      ZIO.logWarning(
+        s"Not all assigned partitions have a (single) stream or vice versa. " +
+          s"Assigned: ${currentAssigned.mkString(",")}, streams: ${assignedStreams.map(_.tp).mkString(",")}"
       )
-      .when(currentAssigned != assignedStreams.map(_.tp).toSet || currentAssigned.size != assignedStreams.size)
-      .unit
+    }
 
   /**
-   * Check each stream to see if it exceeded its pull interval. If so, halt it. In addition, if any stream has exceeded
-   * its pull interval, shutdown the consumer.
+   * Check each stream to see if it exceeded its pull interval. If so, halt it and also halt the associated
+   * subscription. In addition, if any stream has exceeded its pull interval, shutdown the consumer.
    */
-  private def checkStreamPullInterval(streams: Chunk[PartitionStreamControl]): ZIO[Any, Nothing, Unit] = {
-    def logShutdown(stream: PartitionStreamControl): ZIO[Any, Nothing, Unit] =
-      ZIO.logError(
-        s"Stream for ${stream.tp} has not pulled chunks for more than ${runloopConfig.maxStreamPullInterval}, " +
-          "shutting down. Use ConsumerSettings.withMaxPollInterval or .withMaxStreamPullInterval to set a longer " +
-          "interval when processing a batch of records needs more time."
-      )
+  private def checkStreamPullInterval(state: State): ZIO[Any, Nothing, Unit] = {
+    def timeOutMessage(stream: PartitionStreamControl): String =
+      s"No records were pulled for more than ${runloopConfig.maxStreamPullInterval} for topic partition " +
+        s"${stream.tp}. Use ConsumerSettings.withMaxPollInterval or .withMaxStreamPullInterval to set a longer " +
+        "interval when processing a batch of records needs more time."
 
+    def timeOutCause(timeOutMessage: String): Cause[Throwable] =
+      Cause.fail(new TimeoutException(timeOutMessage) with NoStackTrace)
+
+    // Halt the stream with a timeout message
     def haltTimeout(stream: PartitionStreamControl): UIO[Unit] = {
-      val timeOutMessage =
-        s"No records were pulled for more than ${runloopConfig.maxStreamPullInterval} for topic partition ${stream.tp}."
-      val consumeTimeout = new TimeoutException(timeOutMessage) with NoStackTrace
-      stream.halt(Cause.fail(consumeTimeout))
+      val msg = timeOutMessage(stream)
+      ZIO.logError(msg) *> stream.halt(timeOutCause(msg))
     }
 
     for {
-      now <- Clock.nanoTime
-      anyExceeded <- ZIO.foldLeft(streams)(false) { case (acc, stream) =>
-                       stream
-                         .maxStreamPullIntervalExceeded(now)
-                         .tap(ZIO.when(_)(logShutdown(stream)))
-                         .tap(exceeded => if (exceeded) haltTimeout(stream) else ZIO.unit)
-                         .map(acc || _)
-                     }
-      _ <- shutdown.when(anyExceeded)
+      now           <- Clock.nanoTime
+      haltedStreams <- ZIO.filter(state.assignedStreams)(_.maxStreamPullIntervalExceeded(now))
+      _ <- ZIO.when(haltedStreams.nonEmpty) {
+             for {
+               // Halt the 'inner' stream
+               _ <- ZIO.foreachDiscard(haltedStreams)(haltTimeout)
+               // Halt the 'outer' stream. For each subscription use the topic-partition of the first stream that halted
+               _ <- ZIO.foreachDiscard(state.subscriptionState.subscriptionInfos) { subscriptionInfo =>
+                      val maybeCause = haltedStreams
+                        .find(stream => Subscription.subscriptionMatches(subscriptionInfo.subscription, stream.tp))
+                        .map(stream => timeOutCause(timeOutMessage(stream)))
+                      ZIO.foreachDiscard(maybeCause)(cause => subscriptionInfo.ended.failCause(cause))
+                    }
+               // Shutdown to stop all other subscriptions cleanly.
+               // It goes last so that the failures communicated above don't have to race against a clean shutdown.
+               _ <- shutdown
+             } yield ()
+           }
     } yield ()
   }
 
@@ -493,64 +500,43 @@ private[consumer] final class Runloop private (
             }
           case None => ZIO.succeed(state)
         }
-      case cmd @ RunloopCommand.AddSubscription(newSubscription, _) =>
-        state.subscriptionState match {
-          case SubscriptionState.NotSubscribed =>
-            val newSubState =
-              SubscriptionState.Subscribed(subscriptions = Set(newSubscription), union = newSubscription)
-            cmd.succeed *> doChangeSubscription(newSubState)
-          case SubscriptionState.Subscribed(existingSubscriptions, _) =>
-            val subs = NonEmptyChunk.fromIterable(newSubscription, existingSubscriptions)
-
-            Subscription.unionAll(subs) match {
-              case None => cmd.fail(InvalidSubscriptionUnion(subs)).as(state)
-              case Some(union) =>
-                val newSubState =
-                  SubscriptionState.Subscribed(
-                    subscriptions = existingSubscriptions + newSubscription,
-                    union = union
-                  )
-                cmd.succeed *> doChangeSubscription(newSubState)
-            }
+      case cmd @ RunloopCommand.AddSubscription(newSubscription, ended, _) =>
+        state.subscriptionState.addSubscription(newSubscription, ended) match {
+          case Right(newSubState) => cmd.succeed *> doChangeSubscription(newSubState)
+          case Left(error)        => cmd.fail(error).as(state)
         }
       case RunloopCommand.EndStreamsBySubscription(subscription, cont) =>
         for {
-          _ <- ZIO.foreachDiscard {
+          _ <- ZIO.foreachDiscard(
                  state.assignedStreams.filter(stream => Subscription.subscriptionMatches(subscription, stream.tp))
-               }(_.end)
+               )(_.end)
           _ <- cont.succeed(())
         } yield state.copy(
           pendingRequests =
-            state.pendingRequests.filterNot(req => Subscription.subscriptionMatches(subscription, req.tp))
+            state.pendingRequests.filterNot(req => Subscription.subscriptionMatches(subscription, req.tp)),
+          assignedStreams =
+            state.assignedStreams.filterNot(stream => Subscription.subscriptionMatches(subscription, stream.tp))
         )
-
       case RunloopCommand.RemoveSubscription(subscription, cont) =>
         (state.subscriptionState match {
-          case SubscriptionState.NotSubscribed => ZIO.succeed(state)
-          case SubscriptionState.Subscribed(existingSubscriptions, _) =>
-            val newUnion: Option[(Subscription, NonEmptyChunk[Subscription])] =
-              NonEmptyChunk
-                .fromIterableOption(existingSubscriptions - subscription)
-                .flatMap(subs => Subscription.unionAll(subs).map(_ -> subs))
-
-            newUnion match {
-              case Some((union, newSubscriptions)) =>
-                val newSubState =
-                  SubscriptionState.Subscribed(subscriptions = newSubscriptions.toSet, union = union)
-                doChangeSubscription(newSubState)
-              case None =>
-                ZIO.logDebug(s"Unsubscribing kafka consumer") *>
-                  doChangeSubscription(SubscriptionState.NotSubscribed)
-            }
+          case SubscriptionState.NotSubscribed =>
+            ZIO.succeed(state)
+          case subState: SubscriptionState.Subscribed =>
+            val newSubState = subState.removeSubscription(subscription)
+            ZIO.logDebug(s"No subscriptions left, unsubscribing kafka consumer").unless(newSubState.isSubscribed) *>
+              doChangeSubscription(newSubState)
         }).tapBoth(cont.fail, _ => cont.succeed(()).unit)
       case RunloopCommand.RemoveAllSubscriptions => doChangeSubscription(SubscriptionState.NotSubscribed)
       case RunloopCommand.StopAllStreams         =>
         // End all partition streams and any pending requests. Keep the runloop running so that commits for in-flight
-        // records can still be processed. Keep assigned streams as is to be consistent with consumer assignment
+        // records can still be processed. Keep assigned streams as is to be consistent with consumer assignment.
+        // Subscription streams are ended by succeeding their `ended` promises (failed promises from a halt remain failed).
         for {
           _ <- ZIO.logDebug("Stop all streams initiated")
           _ <- ZIO.foreachDiscard(state.assignedStreams)(_.end)
-          _ <- partitionsHub.publish(Take.end)
+          _ <- ZIO.foreachDiscard(state.subscriptionState.subscriptionInfos) { subscriptionInfo =>
+                 subscriptionInfo.ended.succeed(())
+               }
           _ <- ZIO.logDebug("Stop all streams done")
         } yield state.copy(pendingRequests = Chunk.empty)
     }
@@ -606,8 +592,12 @@ private[consumer] final class Runloop private (
   private def run(initialState: State): ZIO[Scope, Throwable, Any] = {
     import Runloop.StreamOps
 
+    // Regularly send a Loop command to keep running `checkStreamPullInterval`.
+    val loopStream: ZStream[Any, Nothing, RunloopCommand] =
+      ZStream.fromSchedule(Schedule.spaced(runloopConfig.maxStreamPullInterval.dividedBy(2))).as(RunloopCommand.Loop)
+
     ZStream
-      .fromQueue(commandQueue)
+      .mergeAll(2)(ZStream.fromQueue(commandQueue), loopStream)
       .takeWhile(_ != RunloopCommand.StopRunloop)
       .runFoldChunksDiscardZIO(initialState) { (state, commands) =>
         for {
@@ -620,19 +610,21 @@ private[consumer] final class Runloop private (
                                      case true  => handlePoll(stateAfterCommands)
                                      case false => ZIO.succeed(stateAfterCommands)
                                    }
-          // Immediately poll again, after processing all new queued commands
-          _ <- ZIO.whenZIO(shouldPoll(updatedStateAfterPoll))(commandQueue.offer(RunloopCommand.Poll))
+          // Immediately loop again, after processing all new queued commands
+          _ <- ZIO.whenZIO(shouldPoll(updatedStateAfterPoll))(commandQueue.offer(RunloopCommand.Loop))
           // Save the current state for other parts of Runloop (read-only, for metrics only)
           _ <- currentStateRef.set(updatedStateAfterPoll)
+          // Check pull interval last, when it adds commands they are picked up immediately in the next loop
+          _ <- checkStreamPullInterval(updatedStateAfterPoll)
         } yield updatedStateAfterPoll
       }
       .tapErrorCause(cause => ZIO.logErrorCause("Error in Runloop", cause))
-      // Propagate the failure to active per-partition streams and to any new hub subscribers, then exit cleanly.
+      // Propagate the failure to active per-partition streams and to all subscription streams, then exit cleanly.
       .catchAllCause { cause =>
         for {
           state <- currentStateRef.get
           _     <- ZIO.foreachDiscard(state.assignedStreams)(_.halt(cause))
-          _     <- partitionsHub.offer(Take.failCause(cause))
+          _     <- ZIO.foreachDiscard(state.subscriptionState.subscriptionInfos)(_.ended.failCause(cause))
           _     <- drainCommandQueue(cause)
         } yield ()
       }
@@ -655,11 +647,11 @@ private[consumer] final class Runloop private (
     runloopDone.failCause(cause).ignore *>
       commandQueue.takeAll.flatMap { commands =>
         ZIO.foreachDiscard(commands) {
-          case RunloopCommand.AddSubscription(_, cont)          => cont.failCause(cause).unit
+          case RunloopCommand.AddSubscription(_, _, cont)       => cont.failCause(cause).unit
           case RunloopCommand.RemoveSubscription(_, cont)       => cont.failCause(cause).unit
           case RunloopCommand.EndStreamsBySubscription(_, cont) => cont.failCause(cause).unit
           // Explicitly list the other commands to ensure new commands are handled correctly
-          case RunloopCommand.CommitAvailable | RunloopCommand.Poll | RunloopCommand.RemoveAllSubscriptions |
+          case RunloopCommand.CommitAvailable | RunloopCommand.Loop | RunloopCommand.RemoveAllSubscriptions |
               RunloopCommand.Request(_) | RunloopCommand.StopAllStreams | RunloopCommand.StopRunloop =>
             ZIO.unit
         }

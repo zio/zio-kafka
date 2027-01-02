@@ -137,8 +137,11 @@ private[consumer] final class LiveCommitter(
                  ): Unit =
                    Unsafe.unsafe { implicit unsafe =>
                      runtime.unsafe.run {
-                       if (exception == null) doOnComplete(Right(offsets.asScala.toMap))
-                       else doOnComplete(Left(exception))
+                       if (exception == null) {
+                         val offsetsMap: Map[TopicPartition, OffsetAndMetadata] =
+                           if (offsets == null) Map.empty else offsets.asScala.toMap
+                         doOnComplete(Right(offsetsMap))
+                       } else doOnComplete(Left(exception))
                      }.getOrThrowFiberFailure()
                    }
                }

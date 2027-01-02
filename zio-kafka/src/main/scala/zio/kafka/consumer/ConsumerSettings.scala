@@ -1,6 +1,11 @@
 package zio.kafka.consumer
 
-import org.apache.kafka.clients.consumer.{ ConsumerConfig, CooperativeStickyAssignor, RangeAssignor }
+import org.apache.kafka.clients.consumer.{
+  ConsumerConfig,
+  CooperativeStickyAssignor,
+  GroupProtocol => JGroupProtocol,
+  RangeAssignor
+}
 import org.apache.kafka.common.IsolationLevel
 import zio._
 import zio.kafka.consumer.Consumer.OffsetRetrieval
@@ -9,6 +14,7 @@ import zio.kafka.consumer.metrics.ConsumerMetricsObserver
 import zio.kafka.security.KafkaCredentialStore
 import zio.metrics.MetricLabel
 
+import java.util.Locale
 import scala.jdk.CollectionConverters._
 
 /**
@@ -43,6 +49,7 @@ final case class ConsumerSettings(
   diagnostics: Consumer.ConsumerDiagnostics = Consumer.NoDiagnostics,
   emptyPollCountToMetaRefresh: Option[Int] = None
 ) {
+  import ConsumerSettings._
 
   /**
    * Tunes the consumer for high throughput.
@@ -176,10 +183,11 @@ final case class ConsumerSettings(
 
   /**
    * Set Kafka's `max.poll.interval.ms` configuration. See
-   * https://kafka.apache.org/documentation/#consumerconfigs_max.poll.interval.ms for more information.
+   * https://kafka.apache.org/44/configuration/consumer-configs/#consumerconfigs_max.poll.interval.ms for more
+   * information.
    *
    * The default is 5 minutes. Make sure that all records from a single poll can be processed in this interval. See also
-   * the [[withMaxPollRecords maxPollRecords]] configuration.
+   * the [[withMaxPollRecords maxPollRecords]] and [[withMaxStreamPullInterval maxStreamPullInterval]] configurations.
    */
   def withMaxPollInterval(maxPollInterval: Duration): ConsumerSettings =
     withProperty(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, maxPollInterval.toMillis.toString)
@@ -287,6 +295,18 @@ final case class ConsumerSettings(
    */
   def withMaxRebalanceDuration(value: Duration): ConsumerSettings =
     copy(maxRebalanceDuration = Some(value))
+
+  /** Sets the group protocol. */
+  def withGroupProtocol(groupProtocol: GroupProtocol): ConsumerSettings =
+    withProperty(ConsumerConfig.GROUP_PROTOCOL_CONFIG, groupProtocol.name)
+
+  /** Force use of the classic group protocol. */
+  def withClassicGroupProtocol(): ConsumerSettings =
+    withGroupProtocol(ClassicGroupProtocol)
+
+  /** Enable the KIP-848 consumer group protocol. */
+  def withConsumerGroupProtocol(): ConsumerSettings =
+    withGroupProtocol(ConsumerGroupProtocol)
 
   /** Sets the properties of the given credential store, for example the TLS key store and trust store. */
   def withCredentials(credentialsStore: KafkaCredentialStore): ConsumerSettings =
@@ -423,12 +443,16 @@ final case class ConsumerSettings(
   def withDiagnostics(diagnostics: Consumer.ConsumerDiagnostics): ConsumerSettings =
     copy(diagnostics = diagnostics)
 
+  /** When p evaluates to true, apply f on the settings. */
+  def when(p: => Boolean)(f: ConsumerSettings => ConsumerSettings): ConsumerSettings =
+    if (p) f(this) else this
+
   /**
    * Configuration for the underlying java Kafka client.
    */
   def driverSettings: Map[String, AnyRef] =
     Map(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG -> "false") ++
-      Option.when(rebalanceSafeCommits)(
+      Option.when(rebalanceSafeCommits && !consumerGroupProtocolEnabled)(
         ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG -> classOf[RangeAssignor].getName
       ) ++
       properties
@@ -448,6 +472,16 @@ final case class ConsumerSettings(
           "OffsetRetrieval.Manual is no longer supported. Switch to OffsetRetrieval.External, use " +
             "OffsetRetrieval.Manual.toExternal to convert an existing Manual implementation, " +
             "or use ConsumerSettings.withOffsetRetrieval which converts it automatically."
+        ) ++
+        assert(
+          consumerGroupProtocolEnabled ==> (
+            !properties.contains("session.timeout.ms") &&
+              !properties.contains("heartbeat.interval.ms") &&
+              !properties.contains("partition.assignment.strategy")
+          ),
+          "When the consumer group protocol is enabled, " +
+            "properties `partition.assignment.strategy`, `session.timeout.ms` and `heartbeat.interval.ms` " +
+            "must not be set."
         )
     }
 
@@ -497,6 +531,14 @@ final case class ConsumerSettings(
   private def assert(assertion: => Boolean, error: String): Chunk[String] =
     if (assertion) Chunk.empty else Chunk.single(error)
 
+  private def consumerGroupProtocolEnabled: Boolean = {
+    val groupProtocol = properties
+      .get(ConsumerConfig.GROUP_PROTOCOL_CONFIG)
+      .map(_.toString)
+      .getOrElse(ConsumerConfig.DEFAULT_GROUP_PROTOCOL)
+      .toLowerCase(Locale.ROOT)
+    groupProtocol == JGroupProtocol.CONSUMER.name.toLowerCase(Locale.ROOT)
+  }
 }
 
 /** Constructors for [[ConsumerSettings]]. */
@@ -508,4 +550,10 @@ object ConsumerSettings {
   /** Creates settings with the given bootstrap servers. All other settings have their default value. */
   def apply(bootstrapServers: List[String]): ConsumerSettings =
     new ConsumerSettings().withBootstrapServers(bootstrapServers)
+
+  private final implicit class BooleanImplies(private val p: Boolean) extends AnyVal {
+
+    /** Boolean implies operator. */
+    def ==>(q: => Boolean): Boolean = !p || q
+  }
 }
